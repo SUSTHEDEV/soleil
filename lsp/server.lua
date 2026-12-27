@@ -29,6 +29,9 @@ local documents = {}                                -- uri → text
 local function analyze(source, filename)
     local diags = {}
 
+    -- VS Code sends \r\n line endings on Windows-saved files; normalize before parsing
+    source = source:gsub("\r\n", "\n")
+
     local function push(severity, message, line)
         diags[#diags + 1] = {
             range = {
@@ -62,7 +65,9 @@ local function analyze(source, filename)
     end
 
     -- checker tier (collects warnings + first type error)
-    local list = Checker.check_diagnostics(ast_or_err, {})
+    -- headers resolve next to the source file: foo.sol's require("x") finds x.hds
+    local src_dir = filename and filename:match("^(.*)/") or "."
+    local list = Checker.check_diagnostics(ast_or_err, { header_dirs = { src_dir } })
     for _, d in ipairs(list) do
         push(d.severity, d.message, d.line)
     end

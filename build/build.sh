@@ -15,7 +15,7 @@ MONO=build/soleilc_mono.lua
 
 echo "== combining modules =="
 luacc -o "$MONO" \
-    main parser.parser ast.ast checker.checker checker.stdlib \
+    main parser.parser ast.ast checker.checker checker.stdlib checker.headers \
     codegen.codegen helpers.compile_helpers
 echo "   $(wc -c < "$MONO") bytes"
 

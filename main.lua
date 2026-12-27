@@ -91,9 +91,13 @@ function main()
         helpers.print_ast_tree(ast_tree)
     end
 
+    -- headers resolve next to the source: require("x") finds x.hds alongside it
+    if input_path then
+        meta.header_dirs = { input_path:match("^(.*)/") or "." }
+    end
+
     local ok3, err = pcall(checker.check, ast_tree, meta)
     if not ok3 then fail(err) end
-
     local ok4, lua_source = pcall(codegen.generate, ast_tree)
     if not ok4 then fail(lua_source) end
 
@@ -105,6 +109,12 @@ function main()
     elseif output_path then
         local out, oerr = io.open(output_path, "w")
         if not out then fail("cannot write '" .. output_path .. "': " .. tostring(oerr)) end
+        -- generated-file banner: this file is a build artifact — edits are lost
+        -- on the next compile; the .sol source is the only place to make changes
+        out:write("-- !! AUTO-GENERATED FILE -- DO NOT EDIT !!\n")
+        out:write("-- Compiled from: ", input_path or "stdin", "\n")
+        out:write("-- Changes made here WILL be overwritten by the next compile.\n")
+        out:write("-- Edit the .sol source file instead.\n\n")
         out:write(lua_source, "\n")
         out:close()
         print("wrote " .. output_path)

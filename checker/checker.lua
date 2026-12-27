@@ -4,6 +4,7 @@
 -- Loud by contract: every violation raises with a line number.
 
 local stdlib = require("checker.stdlib")
+local headers = require("checker.headers")
 local dbg_tb = debug and debug.traceback -- header for stdlib type checking
 local Checker = {}
 
@@ -173,6 +174,18 @@ local function class(name, class_type, abstract, fields, methods, base_class) re
 local options = { allow_incomplete = false }
 
 local describe  -- forward
+-- unknownish: the dynamic quarantine in any shape — bare unknown/any, or a
+-- union carrying them (unknown? is union(unknown, nil))
+local function unknownish(t)
+    if t.kind == "primitive" and (t.name == "unknown" or t.name == "any") then return true end
+    if t.kind == "union" then
+        for _, m in ipairs(t.members) do
+            if m.kind == "primitive" and (m.name == "unknown" or m.name == "any") then return true end
+        end
+    end
+    return false
+end
+
 describe = function(t)
     if t.kind == "primitive" then return t.name end
     if t.kind == "table" then
@@ -203,15 +216,51 @@ local function contains_nil(t)
     return false
 end
 
-local function definitely_returns(stmts) -- very trust me bro feature, indeed
+local function contains_break(node)
+    if type(node) ~= "table" then return false end
+    if node.type then
+        if node.type == "BreakStatement" then return true end
+        for k, v in pairs(node) do
+            if k ~= "type" and type(v) == "table" and contains_break(v) then return true end
+        end
+    else
+        for _, v in ipairs(node) do
+            if contains_break(v) then return true end
+        end
+    end
+    return false
+end
+
+local function definitely_returns(stmts, scope) -- very trust me bro feature, indeed
     for _, s in ipairs(stmts) do
         if s.type == "ReturnStatement" then return true end
-        if s.type == "Block" and definitely_returns(s.statements) then return true end
+        if s.type == "Block" and definitely_returns(s.statements, scope) then return true end
+        -- `while true do ... end` never falls through: it returns somewhere or
+        -- loops forever — either way control cannot exit past it. (A break
+        -- would be an escape hatch; without one this is terminal.)
+        if s.type == "WhileLoop" and s.condition.type == "Boolean"
+              and s.condition.value == true
+              and not contains_break(s.body) then
+            return true
+        end
+        if s.type == "FunctionCall" and s.func.type == "Identifier" then
+            -- error() terminates; so does any declared noreturn function
+            -- (Kotlin's Nothing: a helper that always raises is a terminator)
+            if s.func.name == "error" then
+                return true
+            end
+            if scope then
+                local callee = lookup(scope, s.func.name)
+                if callee and callee.kind == "function" and callee.noreturn then
+                    return true
+                end
+            end
+        end
         if s.type == "IfStatement" and s.elseBlock then
             -- both branches must provably return; elseif chains nest in elseBlock
-            if definitely_returns(s.thenBlock.statements)
+            if definitely_returns(s.thenBlock.statements, scope)
                and (s.elseBlock.type ~= "Block"          -- nested elseif chain
-                    or definitely_returns(s.elseBlock.statements)) then
+                    or definitely_returns(s.elseBlock.statements, scope)) then
                 return true
             end
         end
@@ -319,7 +368,10 @@ compatible = function(src, dst)
         return dst.name == "unknown" or dst.name == "any"   -- out only to itself or any
     end
     if dst.kind == "primitive" and dst.name == "unknown" then
-        return true                                          -- everything flows in
+        -- unknown is non-nullable: nullability is a trait, and nil is only
+        -- welcome where it was invited (unknown?, unions, any, nil itself)
+        if src.kind == "primitive" and src.name == "nil" then return false end
+        return true                                          -- everything else flows in
     end
     if src.kind == "primitive" and dst.kind == "primitive" then
         return src.name == dst.name
@@ -446,9 +498,22 @@ local function check_fn_body(node, fn_type, parent_scope)
     for _, s in ipairs(node.body.statements) do
         check_stmt(s, fn_scope)
     end
+    -- noreturn stamp: the last statement always raises (directly or through
+    -- another noreturn function) — callers treat this fn as a terminator
+    local last = node.body.statements[#node.body.statements]
+    if last and last.type == "FunctionCall" and last.func.type == "Identifier" then
+        if last.func.name == "error" then
+            fn_type.noreturn = true
+        else
+            local callee = lookup(fn_scope, last.func.name)
+            if callee and callee.kind == "function" and callee.noreturn then
+                fn_type.noreturn = true
+            end
+        end
+    end
     if fn_type.rets[1] and not contains_nil(fn_type.rets[1])
         and not (fn_type.rets[1].kind == "primitive" and fn_type.rets[1].name == "any") then
-        if not definitely_returns(node.body.statements) then
+        if not definitely_returns(node.body.statements, fn_scope) then
             type_error("declared return type requires all paths to return a value", node)
         end
     end
@@ -485,7 +550,7 @@ infer_expr = function(node, scope, allow_type)
         if not scope.in_varargs then
             type_error("'...' used outside a varargs function", node)
         end
-        return T_ANY
+        return T_UNKNOWN   -- varargs contents are unknowable: the quarantine
     end
 
     if kind == "Identifier" then
@@ -677,6 +742,12 @@ infer_expr = function(node, scope, allow_type)
         if not node.via_dot then
             infer_expr(node.index, scope)   -- t[k]: the index is a real expression
         end                                  -- t.k: the index is a literal key name
+        if t.kind == "primitive" and t.name == "any" then
+            return T_ANY       -- deprecated escape: any-index flows as any
+        end
+        if unknownish(t) then
+            return t           -- dynamic quarantine (incl. unknown?): flows through
+        end
         if t.kind == "record" then
             if node.via_dot then
                 local member = t.fields[node.index.name]
@@ -719,8 +790,55 @@ infer_expr = function(node, scope, allow_type)
             for _, a in ipairs(node.arguments) do infer_expr(a, scope) end
             return T_UNKNOWN
         end
+        -- .hds header resolution: require("x") with a matching header declares
+        -- the module's type through the whole pipeline; without one, the
+        -- stdlib unknown boundary applies (require returns unknown)
+        if node.func.type == "Identifier" and node.func.name == "require"
+            and #node.arguments == 1 and node.arguments[1].type == "String" then
+            infer_expr(node.arguments[1], scope)
+            local fields, hit = headers.resolve(node.arguments[1].value, options.header_dirs)
+            if hit and hit.error then
+                type_error("module header '" .. node.arguments[1].value .. ".hds': "
+                    .. hit.error, node)
+            end
+            if hit and hit.incomplete and hit.incomplete > 0 and not options.allow_incomplete then
+                type_error("module header '" .. node.arguments[1].value
+                    .. ".hds' is marked INCOMPLETE (" .. hit.incomplete
+                    .. " marker(s)) — fix or set allow_incomplete", node)
+            end
+            if fields then
+                local hfields = {}
+                for fname, sig in pairs(fields) do
+                    local params = {}
+                    for _, p in ipairs(sig.params) do params[#params + 1] = from_ast(p) end
+                    hfields[fname] = { kind = "function", params = params,
+                        ret = sig.ret and from_ast(sig.ret) or nil,
+                        varargs = sig.varargs or false }
+                end
+                return record(hfields)
+            end
+            -- Teal convention: .hds outranks .lua; a plain .lua module next to
+            -- the source infers member existence + arity (types stay unknown);
+            -- .luac / nothing → the stdlib unknown boundary
+            local ifields = headers.infer(node.arguments[1].value, options.header_dirs)
+            if ifields then
+                local hfields = {}
+                for fname, sig in pairs(ifields) do
+                    local params = {}
+                    for _, p in ipairs(sig.params) do params[#params + 1] = from_ast(p) end
+                    hfields[fname] = { kind = "function", params = params,
+                        ret = sig.ret and from_ast(sig.ret) or nil,
+                        varargs = sig.varargs or false }
+                end
+                return record(hfields)
+            end
+        end
         local ft = infer_expr(node.func, scope, true)
         if ft.kind ~= "function" then
+            if unknownish(ft) then
+                for _, a in ipairs(node.arguments) do infer_expr(a, scope) end
+                return T_UNKNOWN                 -- dynamic callee: check args, quarantine result
+            end
             if ft.kind == "primitive" and ft.name == "any" then
                 for _, a in ipairs(node.arguments) do infer_expr(a, scope) end
                 return T_ANY                     -- untyped callee: check args, trust result
@@ -794,6 +912,10 @@ infer_expr = function(node, scope, allow_type)
         end
         if mt.kind == "table" then
             mt = mt.value                        -- method = the value stored under the key
+        end
+        if unknownish(obj_t) then
+            for _, a in ipairs(node.arguments) do infer_expr(a, scope) end
+            return obj_t                         -- dynamic receiver: check args, quarantine result
         end
         if obj_t.kind == "class" then
             local c, m, declaring = obj_t, nil, nil
@@ -908,6 +1030,10 @@ infer_expr = function(node, scope, allow_type)
             return common or T_ANY
         end
         if mt.kind ~= "function" then
+            if unknownish(mt) then
+                for _, a in ipairs(node.arguments) do infer_expr(a, scope) end
+                return T_UNKNOWN   -- dynamic container: method access flows through
+            end
             if mt.kind == "primitive" and mt.name == "any" then
                 for _, a in ipairs(node.arguments) do infer_expr(a, scope) end
                 return T_ANY
@@ -1157,15 +1283,24 @@ infer_expr = function(node, scope, allow_type)
 end
 
 local function call_rets(node, scope)
+    -- only CALLS spread: a local function declaration value must NOT be
+    -- inferred here (it would check the body before the name is declared,
+    -- breaking self-recursion — the LocalDeclaration branch handles it)
+    if node.type ~= "FunctionCall" and node.type ~= "Paren" and node.type ~= "MethodCall" then
+        return nil
+    end
     infer_expr(node, scope)                       -- full call check: arity + args
     if node.type == "Paren" then node = node.expr end   -- (f()) truncates to one ret
-    -- select(n, ...) spreads n-1 unknowns into the assignment targets
+    -- select(n, a1..ak) spreads a(n+1)..ak — the ACTUAL argument types —
+    -- into the assignment targets. A varargs tail types as unknown:
+    -- the arity is unknowable → zero known rets, honestly conservative.
     if node.type == "FunctionCall" and node.func.type == "Identifier"
           and node.func.name == "select"
           and node.arguments[1] and node.arguments[1].type == "Number" then
         local rets = {}
-        for _ = 2, math.floor(node.arguments[1].value) do
-            rets[#rets + 1] = T_UNKNOWN
+        local n = math.floor(node.arguments[1].value)
+        for i = n + 1, #node.arguments do
+            rets[#rets + 1] = infer_expr(node.arguments[i], scope)
         end
         return rets
     end
@@ -1200,8 +1335,14 @@ check_stmt_raw = function(node, scope)
         if spread then
             for i, name_node in ipairs(node.names) do
                 local t = spread[i]
-                if declared and t and not compatible(t, declared) then
-                    type_error("cannot initialize '" .. name_node.name .. "'", node)
+                if declared then
+                    if t and not compatible(t, declared) then
+                        type_error("cannot initialize '" .. name_node.name .. "'", node)
+                    elseif not t and not contains_nil(declared) then
+                        -- missing spread values are nil; the declaration must accept nil
+                        type_error("cannot initialize '" .. name_node.name
+                            .. "' — value " .. i .. " is missing (nil)", node)
+                    end
                 end
                 declare(scope, name_node.name, t or T_NIL)   -- missing rets = nil, honestly typed
             end
@@ -1211,7 +1352,17 @@ check_stmt_raw = function(node, scope)
         for i, name_node in ipairs(node.names) do
             local value_node = node.values[i]
             local inferred = nil
-            if value_node then
+            -- local-function self-recursion: `local function f() ... f() ... end`
+            -- must see its own name while the body checks — declare the shell
+            -- first, check the body against it, then use the completed type
+            -- (the FunctionDeclaration statement form already does this; the
+            -- sugar desugars to a LocalDeclaration, so it gets the same order)
+            if value_node and value_node.type == "FunctionDeclaration" and #node.names == 1 then
+                local fn_type = { kind = "function", params = {}, rets = {}, varargs = false }
+                declare(scope, name_node.name, fn_type)
+                check_fn_body(value_node, fn_type, scope)
+                inferred = fn_type
+            elseif value_node then
                 inferred = infer_expr(value_node, scope)
             end
             if declared then
@@ -1223,8 +1374,21 @@ check_stmt_raw = function(node, scope)
                 end
                 declare(scope, name_node.name, declared)
             else
-                -- no annotation: infer from the value; bare `local x` is permissive
-                declare(scope, name_node.name, inferred or T_ANY)
+                -- no annotation: infer from the value. NO initializer and NO
+                -- annotation = no known shape — Kotlin's rule, fully: the type
+                -- MUST be known. Typed-uninitialized (`local x : number`) is
+                -- the sanctioned deferred form.
+                if not value_node then
+                    type_error("declaration '" .. name_node.name
+                        .. "' needs a type or an initializer", node)
+                end
+                -- an EMPTY table literal has nothing to infer from either
+                if value_node and value_node.type == "TableConstruction"
+                    and #(value_node.fields or {}) == 0 then
+                    type_error("empty table literal has no inferable type — annotate it"
+                        .. " (e.g. : table[string, unknown])", node)
+                end
+                declare(scope, name_node.name, inferred or T_UNKNOWN)
             end
         end
         return
@@ -1537,6 +1701,29 @@ check_stmt_raw = function(node, scope)
                 check_stmt(node.elseBlock, scope)
             end
         end
+
+        -- early-return narrowing: a TERMINAL then-branch (return/error) means
+        -- the code after the if runs only in the else-case — apply the else
+        -- shadows to the enclosing scope (Kotlin's `if (x == null) return`
+        -- leaves x non-null below). Sound: reaching the continuation proves
+        -- the condition was false. Assignments in the branch cancel shadows.
+        if not node.elseBlock and #narrows > 0
+              and node.thenBlock.type == "Block"
+              and definitely_returns(node.thenBlock.statements, scope) then
+            for _, nr in ipairs(narrows) do
+                if not assigns_key(node.thenBlock, nr.key) and nr.else_t then
+                    if nr.is_var then
+                        local t0 = lookup(scope, nr.key)
+                        if t0 ~= nr.else_t then
+                            declare(scope, nr.key, nr.else_t)
+                        end
+                    else
+                        scope.field_narrows = scope.field_narrows or {}
+                        scope.field_narrows[nr.key] = nr.else_t
+                    end
+                end
+            end
+        end
         return
     end
 
@@ -1622,7 +1809,12 @@ check_stmt_raw = function(node, scope)
                     type_error("missing return value " .. i, node)
                 end
             end
-            -- extra returned values beyond the declared list: legal Lua, unconstrained
+            -- the signature is a contract in BOTH directions: no untyped extras
+            if #node.values > #rets then
+                type_error("too many return values: declared " .. #rets
+                    .. ", got " .. #node.values
+                    .. " — add return types or drop the extras", node)
+            end
         end
         return
     end
@@ -1638,10 +1830,42 @@ check_stmt_raw = function(node, scope)
     if kind == "FunctionDeclaration" then
         -- named function: build type, declare, then check body via the shared helper
         local fn_type = { kind = "function", params = {}, varargs = false }
-        if node.name then
-            if node.name.type ~= "Identifier" then
-                type_error("dotted function declarations are not supported yet — assign an anonymous function instead", node)
+        if node.name and node.name.type ~= "Identifier" then
+            -- dotted declaration: function t.f(...) end == t.f = function(...) end.
+            -- The base must be a known table/record; the key follows the dot-key
+            -- rules; the fn type must flow into the field's declared value type.
+            local nm = node.name
+            if nm.type ~= "TableIndex" or not nm.table then
+                type_error("unsupported function name form", node)
+                return
             end
+            local fname = nm.index and (nm.index.name or nm.index.value) or "?"
+            local base_t = infer_expr(nm.table, scope)
+            if not base_t or (base_t.kind ~= "table" and base_t.kind ~= "record") then
+                type_error("dotted function declarations need a table or record base", node)
+                return
+            end
+            if base_t.kind == "table" and not compatible(T_STRING, base_t.key) then
+                type_error("dot access requires string keys (table keys are "
+                    .. describe(base_t.key) .. ")", node)
+            end
+            check_fn_body(node, fn_type, scope)
+            if base_t.kind == "table" then
+                local vt = base_t.value
+                if vt and not compatible(fn_type, vt) then
+                    type_error("cannot assign the function to field '" .. fname
+                        .. "': expected " .. describe(vt), node)
+                end
+            elseif base_t.kind == "record" then
+                local member = base_t.fields[fname]
+                if member and not compatible(fn_type, member) then
+                    type_error("cannot assign the function to member '" .. fname
+                        .. "': expected " .. describe(member), node)
+                end
+            end
+            return
+        end
+        if node.name then
             declare(scope, node.name.name, fn_type)
         end
         check_fn_body(node, fn_type, scope)
@@ -1908,6 +2132,7 @@ end
 -- Checker.check(ast_nodes) — entry point: a list of top-level statements
 function Checker.check(ast_nodes, meta)
     local global_scope = new_scope(nil)
+    options.header_dirs = meta and meta.header_dirs or nil   -- per-check: no stale dirs
     for name, t in pairs(stdlib) do
         declare(global_scope, name, t)
     end

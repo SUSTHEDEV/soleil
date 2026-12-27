@@ -46,7 +46,7 @@ local valid = {
   "local x = 1 + 2 * 3",
   "local s = \"a\" .. \"b\"",
   "local c = 1 < 2",
-  "local t = {}\nlocal x = -#t",
+  "local t : table[unknown, unknown] = {}\nlocal x = -#t",
   "local x = 2 ^ 3",
   -- blocks & scoping
   "do local x = 1 end",
@@ -54,7 +54,7 @@ local valid = {
   "local x = true\nwhile x do break end",
   "repeat until x",
   "for i = 1, 10 do end",
-  "local t = {}\nfor k, v in pairs(t) do end",
+  "local t : table[unknown, unknown] = {}\nfor k, v in pairs(t) do end",
   -- functions parse & declare (call checking is Step 3)
   "local f = function(x : number) : number return x end",
   "function g(a : number, b : string) end",
@@ -70,7 +70,7 @@ local valid = {
   "local t : string = string.sub(\"abc\", 1, 2)",
   "local s : string = tostring(5)",
   "local n : number? = tonumber(\"x\")",
-  "local t = {}\nsetmetatable(t, {})",
+  "local t : table[unknown, unknown] = {}\nsetmetatable(t, {})",
   "pcall(print, 1)",
   "local t : table[string, number] = {}\nfor k, v in pairs(t) do local n2 : number = v end",
   "local t : table[string] = {}\nfor i, v in ipairs(t) do local s2 : string = v end",
@@ -187,6 +187,22 @@ local valid = {
   "android: number = 4\nlocal n : number = android",
   "android: number = 4\nandroid: number = 5",
   "local s = \"x\"\nprint(s:upper())",
+  -- unknown is a dynamic quarantine: indexing and calling flow through as
+  -- unknown (module objects from require etc.); concrete-type USES still guard
+  "local x : unknown = 5\nlocal v = x.k\nlocal w : unknown = v",
+  "local x : unknown = 5\nx()\nlocal w : unknown = x",
+  "local f5 = function() : number, string\n    return 1, \"x\"\nend",
+  "local f6 = function() : number\n    return 1\nend",
+  "local f = function() : boolean, boolean\n    return select(1, true, false)\nend",
+  -- typed-uninitialized: the sanctioned deferred form (shape is known)
+  "local x : number\nx = 5\nlocal n : number = x",
+  "local cfg : table[string, unknown]\ncfg[\"k\"] = 1",
+  -- implicit self: class methods without an explicit self param get a typed one
+  "class C(t : string)\n    function d() : string return self.t end\nend\nlocal c = C(\"s\")\nlocal x : string = c:d()",
+  "local x : unknown? = nil\nif x ~= nil then\n    local v : unknown = x.k\nend",
+  "print(nil)\nlocal s : string = tostring(nil)",
+  "local container : table[string, unknown?] = {}\nfunction container.View(id : string) : table[string, unknown?]\n    return { id = id }\nend",
+
   -- access modifiers (SPEC: none/global/local/protected)
   "class Vault(secret : string)\n    local function peek(self : Vault) : string return self.secret end\n"
     .. "    function open(self : Vault) : string return self:peek() end\nend\n"
@@ -266,8 +282,6 @@ local invalid = {
   -- unknown: out only to itself or any
   { "local x : unknown = 5\nlocal n : number = x", "cannot initialize" },
   { "local x : unknown = 5\nlocal n = x + 1", "needs numbers" },
-  { "local x : unknown = 5\nlocal v = x.k", "cannot index" },
-  { "local x : unknown = 5\nx()", "calling a non-function" },
   -- classes: field trust, rule 3, constructors, methods
   { "class Player(name : string?, id : number) function say(self : Player, msg : string) print(msg) end end\nlocal p : Player = Player(\"bob\", 42)\nlocal s : string = p.id", "cannot initialize" },
   { "class Player(name : string?, id : number) function say(self : Player, msg : string) print(msg) end end\nlocal p : Player = Player(\"bob\", 42)\nlocal s : string = p.zzz", "no such field" },
@@ -318,7 +332,6 @@ local invalid = {
   { "class Bag(items : table[number]) end\nlocal b = Bag({9, \"x\"})", "type mismatch" },
   -- class-name discipline
   { "local function f()\n    class Q(x : number) end\n    class Q(y : number) end\n    return Q(1)\nend", "duplicate class name" },
-  { "local function f() : unknown\n    class Q(x : number) end\n    return Q\nend", "as a value" },
   { "local u : unknown = 1\nlocal n : number = u", "expected a compatible type" },
   { "local t : table[string, unknown] = { n = 5 }\nlocal v = t.n\nprint(v + 1)", "needs numbers" },
   { "local a : any = 1", "`any` is deprecated" },
@@ -340,6 +353,30 @@ local invalid = {
   -- annotated declarations
   { "android: number = \"x\"", "cannot initialize" },
   { "android: number = 4\nandroid = \"x\"", "cannot assign" },
+  -- return arity: the signature is a contract in BOTH directions
+  { "local f3 = function() : number\n    return 1, \"x\"\nend", "too many return values" },
+  { "local f4 = function() : table[unknown, unknown?]\n    local t : table[unknown, unknown?] = {}\n    return t, 5\nend", "too many return values" },
+  { "local f7 = function() : number, string\n    return 1\nend", "missing return value" },
+  -- Kotlin alignment: an empty table literal has nothing to infer from
+  { "local t = {}", "no inferable type" },
+  { "local t = {}\nt.k = 1", "no inferable type" },
+  -- the quarantine closed the last any-escape: bare locals are unknown
+  { "local x", "needs a type or an initializer" },
+  { "local x, y", "needs a type or an initializer" },
+  -- dotted function declarations: function t.f(...) == t.f = function(...)
+  { "function nope.View(x : number) : number return x end", "undefined variable" },
+  { "local c : table[string, unknown?] = {}\nfunction c.View(x) : number return x end", "has no type" },
+  { "local c : table[string, unknown?] = {}\nfunction c.View(x : number) : number return \"s\" end", "return 1 type mismatch" },
+  { "local n = 5\nfunction n.View(x : number) : number return x end", "need a table or record base" },
+  { "local c : table[string, number] = {}\nfunction c.View(x : number) : number return x end", "cannot assign the function" },
+  { "local c : table[number, unknown?] = {}\nfunction c.View(x : number) : number return x end", "requires string keys" },
+  -- nullability as a trait: unknown is non-nullable, unknown? invites nil
+  { "local x : unknown = nil", "cannot initialize" },
+  { "local x : unknown = 1\nx = nil", "types do not match" },
+  { "local x : unknown? = 1\nlocal n : number = x", "cannot initialize" },
+  { "class C(t : string)\n    function d() : string return self.nope end\nend", "no such field" },
+  { "local f = function(...)\n    local n : number = select(1, ...)\nend", "cannot initialize" },
+  { "local function f() : unknown\n    class Q(x : number) end\n    return Q\nend", "as a value" },
   { "android: number = 4\nandroid: string = \"s\"", "incompatible type" },
   -- access modifiers
   { "class Vault(secret : string)\n    local function peek(self : Vault) : string return self.secret end\nend\n"
@@ -417,6 +454,38 @@ end
 
 for _, src in ipairs(valid) do run_valid(src) end
 for _, case in ipairs(invalid) do run_invalid(case[1], case[2]) end
+
+-- .hds header resolution: require("x") + x.hds in header_dirs declares the module
+local header_cases = {
+  { "local m = require(\"testmod\")\nlocal s : string = m.greet(\"hi\")", true },
+  { "local m = require(\"testmod\")\nlocal t : table[unknown, unknown] = m.lookup(\"k\")", true },
+  { "local m = require(\"testmod\")\nlocal n : number = m.tick()", true },
+  { "local m = require(\"testmod\")\nlocal n : number = m.greet(\"hi\")", false },
+  { "local m = require(\"testmod\")\nlocal s : string = m.greet(4)", false },
+  { "local m = require(\"testmod\")\nm.nope()", false },
+  { "local m = require(\"nosuchmod\")\nlocal v : unknown = m.anything(1)", true },
+  { "local m = require(\"nosuchmod\")\nlocal n : number = m.anything()", false },
+  -- Teal convention: .hds > .lua (inferred) > .luac/nothing (unknown boundary)
+  { "local m = require(\"plainmod\")\nlocal v : unknown = m.alpha(\"x\")", true },
+  { "local m = require(\"plainmod\")\nm.nope()", false },
+  { "local m = require(\"plainmod\")\nlocal v : unknown = m.alpha()", false },
+  { "local m = require(\"plainmod\")\nlocal n : number = m.alpha(\"x\")", false },
+}
+for _, case in ipairs(header_cases) do
+  local ok, tree = pcall(parser.parse, parser.tokenize(case[1], "soleil"))
+  if not ok then failed = failed + 1
+    print(("FAIL (parse):  %s"):format(case[1]:gsub("\n", " | ")))
+  else
+    local ds = Checker.check_diagnostics(tree, { header_dirs = { "tests" } })
+    if (#ds == 0) == case[2] then
+      passed = passed + 1
+    else
+      failed = failed + 1
+      print(("FAIL (headers): %s -> %s"):format(case[1]:gsub("\n", " | "),
+        #ds > 0 and ds[1].message:gsub("\n", " ") or "accepted but should fail"))
+    end
+  end
+end
 
 print(string.rep("-", 52))
 print(("passed: %d  failed: %d"):format(passed, failed))

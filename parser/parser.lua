@@ -166,6 +166,11 @@ local function tokenize(input, dialect)
         if char == " " or char == "\n" or char == "\t" then
             if char == "\n" then line = line + 1; line_start = cursor end
             cursor = cursor + 1
+        elseif char == "\r" then
+            -- normalize CRLF / lone CR to a single newline (Windows-saved files)
+            if input:sub(cursor + 1, cursor + 1) == "\n" then cursor = cursor + 1 end
+            line = line + 1; line_start = cursor
+            cursor = cursor + 1
         elseif char == "-" and input:sub(cursor, cursor + 1) == "--" then
             -- Skip comments
             cursor = cursor + 2                      -- now just past '--'
@@ -402,7 +407,9 @@ function parse(tokens, markers)
             end
             local args, has_varargs = parse_params()
             if is_method then
-                table.insert(args, 1, ast.Param(ast.Identifier("self"), nil))  -- function a:b() gets implicit self
+                local selfparam = ast.Param(ast.Identifier("self"), nil)  -- function a:b() gets implicit self
+                selfparam.line = fn_line
+                table.insert(args, 1, selfparam)
             end
             local return_types
             if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ":" then
@@ -1193,13 +1200,16 @@ function parse(tokens, markers)
                 end
             elseif tokens[i].type == "IDENTIFIER" then
                 local pname = ast.Identifier(tokens[i].value)
+                local pline = tokens[i].line
                 i = i + 1
                 local ptype
                 if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ":" then
                     i = i + 1                       -- the param consumes ':'
                     ptype = parse_type()
                 end
-                table.insert(params, ast.Param(pname, ptype))
+                local param = ast.Param(pname, ptype)
+                param.line = pline
+                table.insert(params, param)
             else
                 parse_error("expected parameter name")
             end
@@ -1365,6 +1375,17 @@ local is_nested_class = false
                 if not fn.name then
                     parse_error("class methods must be named")
                 end
+                -- implicit self: a class method without an explicit first
+                -- parameter gets `self : ClassName` injected — the parser knows
+                -- the class name here, so the injected param is fully typed
+                -- (the explicit `function show(self : C)` form stays legal)
+                local first = fn.parameters and fn.parameters[1]
+                if not (first and first.name and first.name.name == "self") then
+                    local selfparam = ast.Param(ast.Identifier("self"),
+                        { type = "Type", type_name = class_name.name, line = fn.line or 0, nullable = false })
+                    selfparam.line = fn.line or 0
+                    table.insert(fn.parameters, 1, selfparam)
+                end
                 fn.overrides = is_override
                 fn.abstract = is_abstract_member
                 fn.is_default = is_default
@@ -1426,9 +1447,22 @@ local is_nested_class = false
     return ast_nodes, { incomplete = markers or {} }  -- nodes + incomplete markers
 end
 
+-- parse a standalone type string (used by .hds module headers):
+-- "table[string, number?]" → Type AST, via the real grammar (a synthetic
+-- annotated local drives the normal pipeline; its annotation IS the type)
+local function parse_type_string(text)
+    local nodes = parse(tokenize("local __soleil_type_probe : " .. text .. " = nil", "soleil"))
+    local decl = nodes[1]
+    if decl and decl.type == "LocalDeclaration" and decl.declaration_type then
+        return decl.declaration_type
+    end
+    parse_error("cannot parse type: '" .. text .. "'")
+end
+
 return {
     tokenize = tokenize,
     parse = parse,
+    parse_type_string = parse_type_string,
     parse_set_quiet = parse_set_quiet,
     parse_diagnostics_reset = parse_diagnostics_reset,
     parse_diagnostics_take = parse_diagnostics_take

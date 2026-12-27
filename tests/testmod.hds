@@ -1,0 +1,8 @@
+-- testmod.hds — fixture for header resolution tests
+-- declared here: what require("testmod") hands back
+
+function testmod.greet(name : string) : string end
+
+function testmod.lookup(key : string) : table[unknown, unknown] end
+
+function testmod.tick(n : number?) : number end

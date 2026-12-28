@@ -106,6 +106,28 @@ local function lookup_owner(scope, name)     -- which scope declared it (nil = n
     return nil
 end
 
+local function mark_unassigned(scope, name)
+    scope.unassigned = scope.unassigned or {}
+    scope.unassigned[name] = true
+end
+
+local type_error               -- from_ast's unknown-type errors carry node lines
+
+local function check_unassigned(scope, name, node)
+    local owner = lookup_owner(scope, name)
+    if owner and owner.unassigned and owner.unassigned[name] then
+        type_error("'" .. name .. "' used before assignment — initialize at "
+            .. "declaration or declare it nullable", node)
+    end
+end
+
+local function clear_unassigned(scope, name)
+    local owner = lookup_owner(scope, name)
+    if owner == scope and owner.unassigned then   -- straight-line only
+        owner.unassigned[name] = nil
+    end
+end
+
 -- ===========================================================================
 -- 1. TYPE MODEL (internal — converted from AST type nodes, never reused raw)
 --    T := { kind = "primitive", name = "number"|"string"|"boolean"|"nil"|"any" }
@@ -120,6 +142,30 @@ local function prim(name) return { kind = "primitive", name = name } end
 local T_NUMBER, T_STRING, T_BOOLEAN = prim("number"), prim("string"), prim("boolean")
 local T_NIL, T_ANY, T_UNKNOWN = prim("nil"), prim("any"), prim("unknown")
 
+-- structural type key: two identically-shaped types dedupe to one union
+-- member (tostring-based identity collapsed distinct-but-equal function
+-- types, leaving union{fn, fn} that calls rejected)
+local function type_key(t)
+    if t.kind == "primitive" then return "p:" .. t.name end
+    if t.kind == "union" then
+        local keys = {}
+        for _, m in ipairs(t.members) do keys[#keys + 1] = type_key(m) end
+        table.sort(keys)
+        return "u:[" .. table.concat(keys, "|") .. "]"
+    end
+    if t.kind == "table" then
+        return "t:" .. tostring(t.form) .. ":" .. type_key(t.key) .. ":" .. type_key(t.value)
+    end
+    if t.kind == "function" then
+        local ps, rs = {}, {}
+        for _, p in ipairs(t.params or {}) do ps[#ps + 1] = type_key(p) end
+        for _, r in ipairs(t.rets or (t.ret and { t.ret } or {})) do rs[#rs + 1] = type_key(r) end
+        return "f:[" .. table.concat(ps, ",") .. "]->[" .. table.concat(rs, ",") .. "]"
+    end
+    if t.kind == "class" then return "c:" .. tostring(t.qname or t.name) end
+    return tostring(t)      -- records: pointer identity IS their semantics
+end
+
 local function union(members)
     -- flatten nested unions (index reads wrap the WHOLE element union in nil-
     -- removal guards, producing union(union(C,S), nil)) and dedupe members
@@ -129,13 +175,14 @@ local function union(members)
             for _, n in ipairs(m.members) do add(n) end
             return
         end
-        local key = tostring(m)
+        local key = type_key(m)
         if not seen[key] then
             seen[key] = true
             flat[#flat + 1] = m
         end
     end
     for _, m in ipairs(members) do add(m) end
+    if #flat == 1 then return flat[1] end       -- a union of one is just the type
     return { kind = "union", members = flat }
 end
 local function has_nil_member(t)
@@ -275,7 +322,7 @@ end
 -- ===========================================================================
 local class_registry = {}
 local checker_warn             -- defined with type_error; used by from_ast warns
-local type_error               -- from_ast's unknown-type errors carry node lines
+local checker_info               -- info-tier diagnostics: style hints, never gating
 local qname_taken = {}       -- unique flat names for emitted classes
 
 local function from_ast(node, scope, any_ok)
@@ -334,6 +381,20 @@ local function from_ast(node, scope, any_ok)
             members[#members + 1] = from_ast(m, scope, any_ok)
         end
         return union(members)
+    elseif node.type == "FunctionType" then
+        -- (params) -> (rets): the internal function kind already exists —
+        -- declarations and arrows are the same type. rets is always a list;
+        -- () = void (empty list), (nil) = one nil value. varargs: the '...'
+        -- flag rides through — compatible() enforces parity on assignment.
+        local params, rets = {}, {}
+        for _, p in ipairs(node.params) do
+            params[#params + 1] = from_ast(p, scope, any_ok)
+        end
+        for _, r in ipairs(node.rets) do
+            rets[#rets + 1] = from_ast(r, scope, any_ok)
+        end
+        return { kind = "function", params = params, rets = rets,
+                 varargs = node.varargs or false }
     end
     error("checker: cannot convert AST node '" .. tostring(node.type) .. "' to a type")
 end
@@ -412,6 +473,25 @@ compatible = function(src, dst)
         end
         return false
     end
+    if src.kind == "function" and dst.kind == "function" then
+        -- function subtyping: params CONTRAvariant (the implementation must
+        -- accept whatever the contract's callers pass), rets COvariant (it
+        -- must hand back what they expect). Arity: params exact; rets — the
+        -- implementation may return MORE (Lua truncates), never fewer.
+        -- stdlib entries carry singular ret; declarations carry rets lists.
+        if (src.varargs or false) ~= (dst.varargs or false) then return false end
+        local srets = src.rets or (src.ret and { src.ret } or {})
+        local drets = dst.rets or (dst.ret and { dst.ret } or {})
+        if #src.params ~= #dst.params then return false end
+        for i = 1, #dst.params do
+            if not compatible(dst.params[i], src.params[i]) then return false end
+        end
+        if #srets < #drets then return false end
+        for i = 1, #drets do
+            if not compatible(srets[i], drets[i]) then return false end
+        end
+        return true
+    end
     return false
 end
 
@@ -429,6 +509,16 @@ checker_warn = function(msg, node)
             { severity = "warning", message = msg .. where, line = node and node.line }
     end
     parse_warn(msg .. where)
+end
+
+checker_info = function(msg, node)
+    local where = ""
+    if node and node.line then where = " (line " .. node.line .. ")" end
+    if check_diagnostics then
+        check_diagnostics[#check_diagnostics + 1] =
+            { severity = "info", message = msg .. where, line = node and node.line }
+    end
+    lint_info(msg .. where, "linter hint")     -- CLI: "Parse Info:" prefix, info severity
 end
 
 local check_diagnostics_handled = false
@@ -490,6 +580,9 @@ local function check_fn_body(node, fn_type, parent_scope)
         else
             fn_type.varargs = true
             fn_scope.in_varargs = true
+            checker_warn("varargs is the dynamic boundary — the tail is unknown and "
+            .. "dynamic callers bypass all checks; prefer fixed typed parameters "
+            .. "when the arity is known", node)
         end
     end
     if not node.body or fn_type.signature_only then
@@ -558,6 +651,7 @@ infer_expr = function(node, scope, allow_type)
         if not t then
             type_error("undefined variable '" .. node.name .. "'", node)
         end
+        check_unassigned(scope, node.name, node)
         if t.kind == "class" and t.class_type ~= "object" and not allow_type then
             local owner = lookup_owner(scope, node.name)
             if owner.type_bindings and owner.type_bindings[node.name] then
@@ -1304,6 +1398,10 @@ local function call_rets(node, scope)
         end
         return rets
     end
+    if node.type == "FunctionCall" and node.func.type == "Identifier"
+          and (node.func.name == "pcall" or node.func.name == "xpcall") then
+        return { T_BOOLEAN, T_UNKNOWN }
+    end
     if node.type == "FunctionCall" then
         local ft = infer_expr(node.func, scope, true)   -- callee's function type → rets
         if ft.kind == "function" and ft.rets and #ft.rets > 0 then
@@ -1329,7 +1427,10 @@ end
 check_stmt_raw = function(node, scope)
     local kind = node.type
 
-    if kind == "LocalDeclaration" then
+     if kind == "LocalDeclaration" or kind == "GlobalDeclaration" then
+        if kind == "GlobalDeclaration" and scope.parent then
+            type_error("global declarations belong at file scope", node)
+        end
         local declared = node.declaration_type and from_ast(node.declaration_type, scope) or nil
         local spread = #node.values == 1 and call_rets(node.values[1], scope)
         if spread then
@@ -1373,11 +1474,16 @@ check_stmt_raw = function(node, scope)
                         .. "': expected a compatible type", node)
                 end
                 declare(scope, name_node.name, declared)
+                -- DFA (§6.1's rule applied to locals): a non-nullable
+                -- declaration without an initializer is legal but flagged —
+                -- reads before a straight-line assignment error at the read
+                -- site, where the proof actually lives
+                if not value_node and not contains_nil(declared) then
+                    mark_unassigned(scope, name_node.name)
+                end
             else
                 -- no annotation: infer from the value. NO initializer and NO
-                -- annotation = no known shape — Kotlin's rule, fully: the type
-                -- MUST be known. Typed-uninitialized (`local x : number`) is
-                -- the sanctioned deferred form.
+                -- annotation = no known shape — the type MUST be known.
                 if not value_node then
                     type_error("declaration '" .. name_node.name
                         .. "' needs a type or an initializer", node)
@@ -1417,6 +1523,7 @@ check_stmt_raw = function(node, scope)
                         type_error("re-declaring '" .. target.name
                             .. "' with an incompatible type", node)
                     end
+                    clear_unassigned(scope, target.name)   -- x : T = v discharges the flag
                 else
                     declare(scope, target.name, dt)
                 end
@@ -1435,6 +1542,7 @@ check_stmt_raw = function(node, scope)
                         if declared and not compatible(t, declared) then
                             type_error("cannot assign: types do not match", node)
                         end
+                        clear_unassigned(scope, target.name)
                     elseif target.type == "TableIndex" then
                         local tt = infer_expr(target.table, scope)
                         if tt and tt.kind == "table" then
@@ -1506,6 +1614,7 @@ check_stmt_raw = function(node, scope)
                 if vt and not compatible(vt, t) then
                     type_error("cannot assign: types do not match", node)
                 end
+                clear_unassigned(scope, target.name)
             else
                 type_error("cannot assign to this expression", node)
             end
@@ -1782,6 +1891,32 @@ check_stmt_raw = function(node, scope)
             type_error("this function declares no return types — it cannot return values;"
                 .. " add return types or return nothing", node)
         end
+        -- chunk-level export-table hint: a re-export return earns an info
+        -- pointing at `global` markers (factories are never hinted)
+        if not rets and #node.values == 1 then
+            local v = node.values[1]
+            local hits
+            if v.type == "TableConstruction" and #(v.fields or {}) > 0 then
+                hits = {}
+                for _, f in ipairs(v.fields) do
+                    local fv = f.value
+                    if not (fv and fv.type == "Identifier" and lookup(scope, fv.name)) then
+                        hits = nil
+                        break
+                    end
+                    hits[#hits + 1] = fv.name
+                end
+            elseif v.type == "Identifier" then
+                local t = lookup(scope, v.name)
+                if t and t.kind == "table" then hits = { v.name } end
+            end
+            if hits then
+                checker_info("this module re-exports its API through an explicit "
+                    .. "return table — mark the declarations with `global` instead and "
+                    .. "the compiler generates the export table and .hds header for you, "
+                    .. "e.g.: global function " .. hits[1] .. "()", node)
+            end
+        end
         if rets and #node.values == 1 then
             local spread = call_rets(node.values[1], scope)
             if spread then
@@ -1894,6 +2029,9 @@ check_stmt_raw = function(node, scope)
         end
         ct.qname = ct.qname or node.name.name
         ct.is_final = node.is_final
+        if ct.abstract and ct.is_final then
+            type_error("'final abstract' is contradictory (SPEC §6.6)", node)
+        end
         ct.visibility = node.visibility
         node.qname = ct.qname
         local implements_ifaces = {}
@@ -2131,6 +2269,21 @@ end
 
 -- Checker.check(ast_nodes) — entry point: a list of top-level statements
 function Checker.check(ast_nodes, meta)
+    -- conflict rule: explicit return owns the module surface — markers are dead
+    local ret_node, marked = nil, {}
+    for _, stmt in ipairs(ast_nodes) do
+        if stmt.type == "ReturnStatement" then ret_node = stmt end
+        if stmt.type == "GlobalDeclaration" then
+            for _, n in ipairs(stmt.names) do marked[#marked + 1] = n.name end
+        elseif stmt.global_export and stmt.name and stmt.name.type == "Identifier" then
+            marked[#marked + 1] = stmt.name.name
+        end
+    end
+    if ret_node and #marked > 0 then
+        checker_warn("explicit return owns this module's surface — global markers"
+            .. " here are ignored ('" .. table.concat(marked, "', '")
+            .. "' will not be exported or emitted to .hds)", ret_node)
+    end
     local global_scope = new_scope(nil)
     options.header_dirs = meta and meta.header_dirs or nil   -- per-check: no stale dirs
     for name, t in pairs(stdlib) do

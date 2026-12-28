@@ -9,7 +9,6 @@ local NIL = { kind = "primitive", name = "nil" }
 local B = { kind = "primitive", name = "boolean" }
 
 local function opt(t) return { kind = "union", members = { t, NIL } } end
-local function record(fields) return { kind = "record", fields = fields } end
 
 local UN = { kind = "primitive", name = "unknown" }
 local U = opt(UN)   -- unknown? — the stdlib accepts anything, nil included
@@ -42,6 +41,13 @@ local base = {
     ["pcall"] = fn({ U }, B, true),           -- v1: ret is just the boolean; results are any
     ["setmetatable"] = fn({ map(U, U), map(U, U) }, map(U, U)),   -- returns its (untyped) table argument
     ["getmetatable"] = fn({ U }, map(U, U)),
+
+    ["package"] = record({
+        path    = S,
+        cpath   = S,
+        loaded  = map(U, U),
+        preload = map(U, U),
+    }),
 
     ["string"] = record({
         sub    = fn({ S, N, opt(N) }, S),

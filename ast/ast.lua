@@ -11,6 +11,15 @@ function AST.LocalDeclaration(names, values, declaration_type)
     }
 end
 
+function AST.GlobalDeclaration(names, values, declaration_type)
+    return {
+        type = "GlobalDeclaration",
+        names = names,              -- list of Identifier nodes
+        values = values,            -- list of expression nodes (empty = plain declaration)
+        declaration_type = declaration_type
+    }
+end
+
 function AST.Assignment(variables, values, value_type)
     return {
         type = "Assignment",
@@ -272,6 +281,15 @@ function AST.Paren(expr)                     -- (expr): truncates multi-returns
     return {
         type = "Paren",
         expr = expr
+    }
+end
+
+function AST.FunctionType(params, rets, varargs)
+    return {
+        type = "FunctionType",
+        params = params,     -- {type node...} — the fixed param prefix
+        rets = rets,         -- {type node...} — ALWAYS a list: (T) one, (A, B) 2+, () void
+        varargs = varargs or false   -- trailing '...' in the param list — tail is unknown
     }
 end
 

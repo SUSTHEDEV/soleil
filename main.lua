@@ -19,8 +19,13 @@ local function usage()
     print("Options:")
     print("  -o, --output <file>  Write generated Lua to <file> (default: stdout)")
     print("  --run                Compile and execute in-process")
+    print("  -i, --interpret      Alias for --run")
     print("  -v, --verbose        Dump tokens and AST before compiling")
     print("  -h, --help           Show this help message")
+    print("  -c, --config <file>  Configure the compiler through a TOML file")
+    print("Do note that by default, the compiler will try to find a config file (named Soleil.toml) at the current directory,")
+    print("if not found, it will default to the built-in config.")
+    print("You can also specify a config file with the -c option.")
 end
 
 local i = 1
@@ -98,7 +103,7 @@ function main()
 
     local ok3, err = pcall(checker.check, ast_tree, meta)
     if not ok3 then fail(err) end
-    local ok4, lua_source = pcall(codegen.generate, ast_tree)
+    local ok4, lua_source = pcall(codegen.generate, ast_tree, { dialect = dialect })
     if not ok4 then fail(lua_source) end
 
     if run then

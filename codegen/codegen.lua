@@ -8,6 +8,8 @@ function Codegen.generate(ast_nodes, options)
     -- chunk-local inventory (Phase 2): every name the file binds at chunk level,
     -- forward-declared at the top of the emitted chunk in Phase 3
     local chunk_locals, exports, seen = {}, {}, {}
+    local register_estimate = 0                -- top-level statement locals also
+                                               -- consume registers: budget counts both
     local function record_local(name)
         if not seen[name] then
             seen[name] = true
@@ -21,6 +23,8 @@ function Codegen.generate(ast_nodes, options)
                 record_local(n.name)
                 exports[n.name] = "var"        -- the keyword IS the export marker
             end
+        elseif stmt.type == "LocalDeclaration" then
+            register_estimate = register_estimate + #stmt.names
         elseif stmt.type == "FunctionDeclaration" and stmt.name
                and stmt.name.type == "Identifier" then
             record_local(stmt.name.name)              -- ALL named fns: file-private default
@@ -73,9 +77,12 @@ function Codegen.generate(ast_nodes, options)
                 end
             end
         end
-        -- class export (constructor value) — objects already exported above as
-        -- the instance; this line must not clobber their kind
-        if node.global_export and node.class_type ~= "object" then exports[cname] = "class" end
+        -- class export (constructor value) — only kinds that EMIT a
+        -- constructor (class/data). Interfaces have none (__I_new would be
+        -- nil in the table); objects already exported above as the instance
+        if node.global_export and (node.class_type == "class" or node.class_type == "data") then
+            exports[cname] = "class"
+        end
     end
     -- multiline-aware: continuation lines keep the current indentation
     local function emit(text)
@@ -88,10 +95,12 @@ function Codegen.generate(ast_nodes, options)
             start = nl + 1
         end
     end
-    -- Phase 3: the chunk-local budget guards the forward-declaration header
-    if is_soleil and #chunk_locals > 190 then
+    -- Phase 3: the chunk-local budget guards the forward-declaration header.
+    -- Statement locals share the same 200-register pool — count both sides.
+    if is_soleil and #chunk_locals + register_estimate > 190 then
         error("codegen: file exceeds Lua's 200-local budget (" .. #chunk_locals
-            .. " chunk locals) — split the module")
+            .. " chunk locals + " .. register_estimate
+            .. " statement locals) — split the module")
     end
     if is_soleil and #chunk_locals > 0 then
         emit("local " .. table.concat(chunk_locals, ", "))

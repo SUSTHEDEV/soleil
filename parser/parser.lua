@@ -371,7 +371,19 @@ local function tokenize(input, dialect)
     return tokens, markers
 end
 
-function parse(tokens, markers)
+function parse(tokens, markers, dialect)
+    dialect = dialect or "soleil"      -- binding-site reservation: soleil only
+    -- flat-namespace reservation: '__'-prefixed identifiers bind nowhere —
+    -- chunk-local machinery (classes, interfaces) owns that prefix. Field USES
+    -- (t.__index = f, metatable idiom) are not bindings and stay legal. The
+    -- lua dialect is pass-through: no machinery, no reservation.
+    local function guard_flat_name(word, what)
+        if dialect ~= "lua" and word:match("^__") then
+            parse_error("identifiers beginning with '__' are reserved for"
+                .. " compiler-generated names ('" .. word .. "' as " .. what .. ")")
+        end
+    end
+
     if tokens and tokens[1] then current_parse_line = tokens[1].line or 0 end
     local ast_nodes = {}  -- collect ALL nodes
     local i = 1  -- cursor position
@@ -407,6 +419,7 @@ function parse(tokens, markers)
             local func_name
             local is_method = false
             if i <= #tokens and tokens[i].type == "IDENTIFIER" then
+                guard_flat_name(tokens[i].value, "function name")
                 func_name = ast.Identifier(tokens[i].value)
                 i = i + 1
                 while i <= #tokens and tokens[i].type == "SYMBOL"
@@ -613,6 +626,7 @@ function parse(tokens, markers)
     -- read one loop variable (numeric for: exactly one; generic for: one or more)
     function read_loop_var()
         if i <= #tokens and tokens[i].type == "IDENTIFIER" then
+            guard_flat_name(tokens[i].value, "loop variable")
             local name = tokens[i].value
             i = i + 1
             return ast.Identifier(name)
@@ -756,6 +770,7 @@ function parse(tokens, markers)
             if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
                 parse_error("expected name in " .. noun .. " declaration")
             end
+            guard_flat_name(tokens[i].value, "variable")
             names[#names + 1] = ast.Identifier(tokens[i].value)
             i = i + 1
             if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," then
@@ -1030,8 +1045,9 @@ function parse(tokens, markers)
             if n1 and n1.type == "SYMBOL" and n1.value == ":"
                   and n2 and n2.type == "IDENTIFIER"
                   and n3 and n3.type == "SYMBOL" and n3.value == "=" then
+                guard_flat_name(token.value, "declared name")
                 local name = ast.Identifier(token.value)
-                i = i + 2                                   -- skip name and ':'
+                i = i + 2                                   -- skip name and ':' 
                 local dtype = parse_type()
                 if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "=") then
                     parse_error("expected '=' after the type in a declaration")
@@ -1334,6 +1350,7 @@ function parse(tokens, markers)
                     parse_error("varargs '...' must be the last parameter")
                 end
             elseif tokens[i].type == "IDENTIFIER" then
+                guard_flat_name(tokens[i].value, "parameter")
                 local pname = ast.Identifier(tokens[i].value)
                 local pline = tokens[i].line
                 i = i + 1
@@ -1372,6 +1389,7 @@ function parse(tokens, markers)
         if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
             parse_error("expected " .. kind .. " name")
         end
+        guard_flat_name(tokens[i].value, "class name")
         local class_name = ast.Identifier(tokens[i].value)
         i = i + 1
 
@@ -1586,7 +1604,7 @@ end
 -- "table[string, number?]" → Type AST, via the real grammar (a synthetic
 -- annotated local drives the normal pipeline; its annotation IS the type)
 local function parse_type_string(text)
-    local nodes = parse(tokenize("local __soleil_type_probe : " .. text .. " = nil", "soleil"))
+    local nodes = parse(tokenize("local soleil_type_probe : " .. text .. " = nil", "soleil"))
     local decl = nodes[1]
     if decl and decl.type == "LocalDeclaration" and decl.declaration_type then
         return decl.declaration_type

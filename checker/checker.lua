@@ -1431,6 +1431,17 @@ check_stmt_raw = function(node, scope)
         if kind == "GlobalDeclaration" and scope.parent then
             type_error("global declarations belong at file scope", node)
         end
+        -- shadow guard: a top-level local re-declaring an exported global's
+        -- name would silently swap the export surface's binding (the return
+        -- table resolves to the shadow) — reject it loudly
+        if kind == "LocalDeclaration" and scope.parent == nil and options.exported then
+            for _, name_node in ipairs(node.names) do
+                if options.exported[name_node.name] then
+                    type_error("cannot shadow global export '" .. name_node.name
+                        .. "' with a local declaration", name_node)
+                end
+            end
+        end
         local declared = node.declaration_type and from_ast(node.declaration_type, scope) or nil
         local spread = #node.values == 1 and call_rets(node.values[1], scope)
         if spread then
@@ -2279,6 +2290,11 @@ function Checker.check(ast_nodes, meta)
             marked[#marked + 1] = stmt.name.name
         end
     end
+    -- exported names are guarded bindings: a top-level `local` re-declaring
+    -- one would shadow the export silently (the return table would export the
+    -- wrong binding) — reject it loudly
+    options.exported = {}
+    for _, name in ipairs(marked) do options.exported[name] = true end
     if ret_node and #marked > 0 then
         checker_warn("explicit return owns this module's surface — global markers"
             .. " here are ignored ('" .. table.concat(marked, "', '")

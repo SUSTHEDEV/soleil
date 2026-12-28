@@ -88,7 +88,7 @@ function main()
     end
 
     -- pcall returns (ok, ret1, ret2, ...) FLAT: the tree and meta are separate
-    local ok2, ast_tree, meta = pcall(parser.parse, tokens, markers)
+    local ok2, ast_tree, meta = pcall(parser.parse, tokens, markers, dialect)
     if not ok2 then fail(ast_tree) end
 
     if verbose then

@@ -27,7 +27,7 @@ for _, path in ipairs(files) do
         failed = failed + 1
         print("FAIL(tokenize): " .. path .. " — " .. tostring(tokens):gsub("\n", " "):sub(1, 90))
     else
-        local okp, tree = pcall(parser.parse, tokens)
+        local okp, tree = pcall(parser.parse, tokens, nil, "lua")
         if not okp then
             failed = failed + 1
             print("FAIL(parse): " .. path .. " — " .. tostring(tree):gsub("\n", " "):sub(1, 90))

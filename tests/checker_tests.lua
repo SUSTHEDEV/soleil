@@ -339,6 +339,13 @@ local invalid = {
   { "local x : number\nprint(x)", "used before assignment" },
   { "local x : number\nif true then\n    x = 1\nend\nprint(x)", "used before assignment" },
   { "local t : table[string, unknown] = { n = 5 }\nlocal v = t.n\nprint(v + 1)", "needs numbers" },
+  -- global redeclaration: globals are file-scoped single bindings, not
+  -- last-wins overwrites (the export surface can't express two bindings)
+  { "global counter = 1\nglobal counter = 2", "already declared in this file" },
+  { "global function tick() : string return \"a\" end\n"
+    .. "global function tick() : string return \"b\" end", "already declared in this file" },
+  { "global function tick() : string return \"a\" end\nglobal tick = 5", "already declared in this file" },
+  { "global print = 1", "already declared in this file" },
   { "local a : any = 1", "`any` is deprecated" },
   { "class A(x : number) end\nclass B extends A(0)\n    function f(self : B) : number return super.nope(self) end\nend", "no method" },
   -- interface v2: mandate + implements violations

@@ -154,6 +154,41 @@ test("budget: 50 globals compile, run, and export", function()
     expect(sandbox.g1 == nil, "g1 leaked into globals")
 end)
 
+-- (conflict rule, terminator analysis) a nested unconditional do-return owns
+-- the surface exactly like a top-level return
+test("conflict: nested do-return suppresses auto table", function()
+    local src = 'global function tick() : string return "t" end\ndo\n    return "mine"\nend'
+    local sandbox, ret, err = run(src)
+    expect(not err, err)
+    expect(ret == "mine", "nested do-return should own the surface (got " .. tostring(ret) .. ")")
+    local code = compile(src)
+    expect(not string.find(code, "return {", 1, true), "auto table emitted despite terminating do-return")
+end)
+
+-- fall-through: conditional returns keep exports live
+test("fall-through: conditional if-return keeps exports", function()
+    local sandbox, ret, err = run(
+        'global function tick() : string return "t" end\n'
+      .. 'local fail : boolean = false\n'
+      .. 'if fail then\n    return "err"\nend')
+    expect(not err, err)
+    expect(ret and ret.tick and ret.tick() == "t", "conditional return killed exports (fall-through must keep them)")
+end)
+
+-- if/else both terminating: markers dead
+test("conflict: fully-terminating if/else suppresses auto table", function()
+    local sandbox, ret, err = run(
+        'global function tick() : string return "t" end\n'
+      .. 'local fail : boolean = false\n'
+      .. 'if fail then\n    return "err"\nelse\n    return "ok"\nend')
+    expect(not err, err)
+    expect(ret == "ok", "terminating if/else should own the surface (got " .. tostring(ret) .. ")")
+    local code = compile('global function tick() : string return "t" end\n'
+        .. 'local fail : boolean = false\n'
+        .. 'if fail then\n    return "err"\nelse\n    return "ok"\nend')
+    expect(not string.find(code, "return {", 1, true), "auto table emitted despite terminating if/else")
+end)
+
 print(string.rep("-", 52))
 print(("passed: %d  failed: %d%s"):format(passed, failed,
     failed > 0 and "  (RED — module pattern not yet implemented)" or ""))

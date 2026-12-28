@@ -20,6 +20,15 @@ function AST.GlobalDeclaration(names, values, declaration_type)
     }
 end
 
+function AST.Annotation(decorator_name, decorator_args, stmt)
+    return {
+        type = "Annotation",
+        decorator_name = decorator_name,
+        decorator_args = decorator_args,
+        stmt = stmt
+    }
+end
+
 function AST.Assignment(variables, values, value_type)
     return {
         type = "Assignment",

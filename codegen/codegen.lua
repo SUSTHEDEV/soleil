@@ -4,7 +4,13 @@ function Codegen.generate(ast_nodes, options)
     options = options or {}
     local dialect = options.dialect or "lua"   -- default = current behavior
     local is_soleil = (dialect == "soleil")    -- module pattern: soleil only
+    -- terminator analysis (shared logic with the checker's Phase 6 warning):
+    -- the chunk provably exits via an explicit return iff its last statement
+    -- is a return, a do-block that terminates, or an if-chain where every
+    -- branch (including the final else) terminates. Conditional returns
+    -- (`if c then return end`) fall through — exports stay live there.
     local chunk_has_return = false             -- conflict trigger, consumed in Phase 4
+    local terminator_ret = nil                 -- the return node, for diagnostics
     -- chunk-local inventory (Phase 2): every name the file binds at chunk level,
     -- forward-declared at the top of the emitted chunk in Phase 3
     local chunk_locals, exports, seen = {}, {}, {}
@@ -16,8 +22,30 @@ function Codegen.generate(ast_nodes, options)
             chunk_locals[#chunk_locals + 1] = name
         end
     end
+    local function chunk_terminates(stmts)
+        local last = stmts and stmts[#stmts]
+        if not last then return false, nil end
+        if last.type == "ReturnStatement" then return true, last end
+        if last.type == "Block" then return chunk_terminates(last.statements) end
+        if last.type == "IfStatement" then
+            local node, first_ret = last, nil
+            while node do
+                if not node.thenBlock then return false, nil end
+                local t, r = chunk_terminates(node.thenBlock.statements)
+                if not t then return false, nil end
+                first_ret = first_ret or r
+                if not node.elseBlock then return false, nil end
+                if node.elseBlock.type ~= "IfStatement" then
+                    local t2, r2 = chunk_terminates(node.elseBlock.statements)
+                    return t2, (t2 and (first_ret or r2)) or nil
+                end
+                node = node.elseBlock
+            end
+        end
+        return false, nil
+    end
+    chunk_has_return, terminator_ret = chunk_terminates(ast_nodes)
     for _, stmt in ipairs(ast_nodes) do
-        if stmt.type == "ReturnStatement" then chunk_has_return = true end
         if stmt.type == "GlobalDeclaration" then
             for _, n in ipairs(stmt.names) do
                 record_local(n.name)

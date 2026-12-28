@@ -653,6 +653,32 @@ function parse(tokens, markers, dialect)
         return at(ast.Block(stmts), line)
     end
 
+    -- annotation prefix collection: @[Name(args)] { @[Name(args)] }
+    -- returns the list; payloads must be literal constants
+    function parse_annotation_list(scope)
+        local list = {}
+        while tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "@" do
+            i = i + 1
+            if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
+                parse_error("expected annotation name after '@'")
+            end
+            local ann_name = tokens[i].value
+            i = i + 1
+            local ann_args = {}
+            if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "(" then
+                ann_args = parse_args(scope)
+                for _, a in ipairs(ann_args) do
+                    if not (a.type == "String" or a.type == "Number"
+                          or a.type == "Boolean" or a.type == "Nil") then
+                        parse_error("annotation payloads must be literal constants")
+                    end
+                end
+            end
+            list[#list + 1] = { name = ann_name, args = ann_args, line = tokens[i - 2].line }
+        end
+        return list
+    end
+
     function parse_expression(scope)        -- `or` (loosest)
         local left = parse_and(scope)
         while tokens[i] and tokens[i].type == "KEYWORD" and tokens[i].value == "or" do
@@ -1022,7 +1048,13 @@ function parse(tokens, markers, dialect)
 
         elseif token.type == "SYMBOL" and token.value == "{" then
             parse_error("unexpected '{' — a table constructor is an expression, not a statement")
-
+        
+        elseif token.type == "SYMBOL" and token.value == "@" then
+            local list = parse_annotation_list(scope)
+            local stmt = parse_statement(scope)
+            if not stmt then parse_error("expected statement after annotation list") end
+            stmt.annotations = list
+            return stmt
         elseif token.type == "KEYWORD" and token.value == "if" then
             return parse_if_statement(scope)
 
@@ -1466,6 +1498,7 @@ function parse(tokens, markers, dialect)
                 visibility = tokens[i].value
                 i = i + 1
             end
+            local member_anns = parse_annotation_list(scope)
             if tokens[i].type == "KEYWORD" and tokens[i].value == "default" then
                 i = i + 1
                 is_default = true
@@ -1504,7 +1537,7 @@ function parse(tokens, markers, dialect)
                     parse_error("abstract members are only allowed in abstract classes")
                 end
             end
-local is_nested_class = false
+            local is_nested_class = false
             if tokens[i].type == "KEYWORD"
                and (tokens[i].value == "class" or tokens[i].value == "interface"
                     or tokens[i].value == "data") then
@@ -1528,6 +1561,7 @@ local is_nested_class = false
                 if not fn.name then
                     parse_error("class methods must be named")
                 end
+                fn.annotations = member_anns
                 -- implicit self: a class method without an explicit first
                 -- parameter gets `self : ClassName` injected — the parser knows
                 -- the class name here, so the injected param is fully typed

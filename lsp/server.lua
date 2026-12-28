@@ -39,15 +39,19 @@ local function analyze(source, filename)
                 -- finish at end-of-line: whole-line underline, column-agnostic
                 ["end"] = { line = (line or 1) - 1, character = 1e9 },
             },
-            severity = (severity == "error") and 1 or 2,
+            severity = (severity == "error") and 1 or (severity == "info" and 3 or 2),
             source = "soleilc",
             message = message,
         }
     end
 
     -- lex + parse tier (collects warnings; first error aborts the parse)
+    -- dialect by extension, mirroring the CLI: .lua files are pass-through —
+    -- parse-tier diagnostics only, never soleil type-checking (a Lua harness
+    -- referencing package.path is not a soleil type error)
+    local is_lua = filename and filename:match("%.lua$") or false
     parser.parse_diagnostics_reset()
-    local ok, tokens = pcall(parser.tokenize, source, "soleil")
+    local ok, tokens = pcall(parser.tokenize, source, is_lua and "lua" or "soleil")
     if not ok then
         for _, d in ipairs(parser.parse_diagnostics_take()) do
             push(d.severity, d.message, d.line)
@@ -63,6 +67,7 @@ local function analyze(source, filename)
         push("error", tostring(ast_or_err):gsub("^.-: ", ""), line and tonumber(line) or 1)
         return diags
     end
+    if is_lua then return diags end               -- .lua: parse tier only
 
     -- checker tier (collects warnings + first type error)
     -- headers resolve next to the source file: foo.sol's require("x") finds x.hds

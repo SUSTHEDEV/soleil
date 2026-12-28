@@ -2,7 +2,7 @@
 -- (lua5.1 ../main.lua from a subdirectory must still find codegen/)
 local script_dir = (arg and arg[0] or ""):match("^(.*)/") or "."
 package.path = script_dir .. "/?.lua;" .. package.path
-
+package.path = script_dir .. "annotations/?.lua;" .. package.path
 local codegen = require("codegen.codegen")
 local parser = require("parser.parser")
 local helpers = require("helpers.compile_helpers")
@@ -19,8 +19,13 @@ local function usage()
     print("Options:")
     print("  -o, --output <file>  Write generated Lua to <file> (default: stdout)")
     print("  --run                Compile and execute in-process")
+    print("  -i, --interpret      Alias for --run")
     print("  -v, --verbose        Dump tokens and AST before compiling")
     print("  -h, --help           Show this help message")
+    print("  -c, --config <file>  Configure the compiler through a TOML file")
+    print("Do note that by default, the compiler will try to find a config file (named Soleil.toml) at the current directory,")
+    print("if not found, it will default to the built-in config.")
+    print("You can also specify a config file with the -c option.")
 end
 
 local i = 1
@@ -83,7 +88,7 @@ function main()
     end
 
     -- pcall returns (ok, ret1, ret2, ...) FLAT: the tree and meta are separate
-    local ok2, ast_tree, meta = pcall(parser.parse, tokens, markers)
+    local ok2, ast_tree, meta = pcall(parser.parse, tokens, markers, dialect)
     if not ok2 then fail(ast_tree) end
 
     if verbose then
@@ -98,7 +103,7 @@ function main()
 
     local ok3, err = pcall(checker.check, ast_tree, meta)
     if not ok3 then fail(err) end
-    local ok4, lua_source = pcall(codegen.generate, ast_tree)
+    local ok4, lua_source = pcall(codegen.generate, ast_tree, { dialect = dialect })
     if not ok4 then fail(lua_source) end
 
     if run then

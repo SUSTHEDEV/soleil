@@ -94,15 +94,27 @@ local function same(a, b, path, diffs)
 end
 
 local function roundtrip(name, src, dialect, lowering_only)
-    local ok, tree = pcall(parser.parse, parser.tokenize(src, dialect))
+    local ok_tok, tokens = pcall(parser.tokenize, src, dialect)
+    if not ok_tok then return false, tokens end
+    local ok, tree = pcall(parser.parse, tokens, nil, dialect)
     if not ok then return name, "PARSE-SRC", tostring(tree):gsub("\n", " "):sub(1, 90) end
-    local okg, out = pcall(Codegen.generate, tree)
+    local okg, out = pcall(Codegen.generate, tree, { dialect = dialect })
     if not okg then return name, "EMIT", tostring(out):gsub("\n", " "):sub(1, 90) end
-    local ok2, tree2 = pcall(parser.parse, parser.tokenize(out, dialect))
+    local ok_tok2, tokens2 = pcall(parser.tokenize, out, dialect)
+    if not ok_tok2 then return false, tokens2 end
+    local ok2, tree2 = pcall(parser.parse, tokens2, nil, dialect)
+    if lowering_only then
+        -- lowering outputs bind compiler-reserved names (__machinery locals):
+        -- the emitted artifact is Lua, not soleil source — soleil reparse is
+        -- forbidden by design. Validate by loading instead: the output must
+        -- be executable Lua, which is the contract that matters.
+        local chunk = loadstring(out, "lowering")
+        if not chunk then return name, "LOAD", "emitted output is not valid Lua" end
+        return
+    end
     if not ok2 then
         return name, "REPARSE", tostring(tree2):gsub("\n", " "):sub(1, 90) .. " | emitted: " .. out:gsub("\n", " | "):sub(1, 120)
     end
-    if lowering_only then return end                 -- emit+reparse suffices for lowerings
     local diffs = {}
     same(norm(tree), norm(tree2), name, diffs)
     if #diffs > 0 then

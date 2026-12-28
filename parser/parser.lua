@@ -86,7 +86,9 @@ local reserved_symbols = {
     [":"] = ":",
     ["?."] = "?.",
     ["?:"] = "?:",
-    ["!!"] = "!!"
+    ["->"] = "->",     -- function-type arrow: (params) -> (rets)
+    ["!!"] = "!!",
+    ["@"] = "@", -- Annotation prefix
 } -- same as above
 
 local parse_diagnostics = {}   -- LSP feed: collected warn/error entries
@@ -96,13 +98,19 @@ function laxed_error(message)
 end
 
 local current_parse_line = 0        -- kept fresh by parse/tokenize for error messages
+local fail_fast = true              -- no call-site recovery exists yet: relaxed mode
+                                    -- must stay off until panic-mode skip lands
 
 function parse_error(message)
     local at = current_parse_line > 0 and (" at line " .. current_parse_line) or ""
-    parse_diagnostics[#parse_diagnostics + 1] =
-        { severity = "error", message = "Parse Error" .. at .. ": " .. message,
-          line = current_parse_line }
-    error("Parse Error" .. at .. ": " .. message)
+    local full = "Parse Error" .. at .. ": " .. message
+    if not fail_fast then
+        parse_warn(full)            -- collect + print, keep parsing (recovery WIP)
+    else
+        parse_diagnostics[#parse_diagnostics + 1] =
+            { severity = "error", message = full, line = current_parse_line }
+        error(full)
+    end
 end
 
 -- stamps a source line onto a node; returns the node (chainable)
@@ -132,6 +140,18 @@ function parse_warn(message)
         { severity = "warning", message = message }
     if not parse_quiet then
         print("Parse Warning: " .. message)
+    end
+end
+
+function lint_info(message, T)
+    parse_diagnostics[#parse_diagnostics + 1] =
+        { severity = "info", message = message }
+    if not parse_quiet then
+        if T == "linter hint" then
+            print("Parse Info: " .. message)
+        elseif T == "annotation hint" then
+            print("Compiler Info: " .. message)
+        end
     end
 end
 
@@ -351,7 +371,19 @@ local function tokenize(input, dialect)
     return tokens, markers
 end
 
-function parse(tokens, markers)
+function parse(tokens, markers, dialect)
+    dialect = dialect or "soleil"      -- binding-site reservation: soleil only
+    -- flat-namespace reservation: '__'-prefixed identifiers bind nowhere —
+    -- chunk-local machinery (classes, interfaces) owns that prefix. Field USES
+    -- (t.__index = f, metatable idiom) are not bindings and stay legal. The
+    -- lua dialect is pass-through: no machinery, no reservation.
+    local function guard_flat_name(word, what)
+        if dialect ~= "lua" and word:match("^__") then
+            parse_error("identifiers beginning with '__' are reserved for"
+                .. " compiler-generated names ('" .. word .. "' as " .. what .. ")")
+        end
+    end
+
     if tokens and tokens[1] then current_parse_line = tokens[1].line or 0 end
     local ast_nodes = {}  -- collect ALL nodes
     local i = 1  -- cursor position
@@ -387,6 +419,7 @@ function parse(tokens, markers)
             local func_name
             local is_method = false
             if i <= #tokens and tokens[i].type == "IDENTIFIER" then
+                guard_flat_name(tokens[i].value, "function name")
                 func_name = ast.Identifier(tokens[i].value)
                 i = i + 1
                 while i <= #tokens and tokens[i].type == "SYMBOL"
@@ -593,6 +626,7 @@ function parse(tokens, markers)
     -- read one loop variable (numeric for: exactly one; generic for: one or more)
     function read_loop_var()
         if i <= #tokens and tokens[i].type == "IDENTIFIER" then
+            guard_flat_name(tokens[i].value, "loop variable")
             local name = tokens[i].value
             i = i + 1
             return ast.Identifier(name)
@@ -617,6 +651,32 @@ function parse(tokens, markers)
             or (tokens[#tokens] and tokens[#tokens].line)
             or current_parse_line
         return at(ast.Block(stmts), line)
+    end
+
+    -- annotation prefix collection: @[Name(args)] { @[Name(args)] }
+    -- returns the list; payloads must be literal constants
+    function parse_annotation_list(scope)
+        local list = {}
+        while tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "@" do
+            i = i + 1
+            if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
+                parse_error("expected annotation name after '@'")
+            end
+            local ann_name = tokens[i].value
+            i = i + 1
+            local ann_args = {}
+            if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "(" then
+                ann_args = parse_args(scope)
+                for _, a in ipairs(ann_args) do
+                    if not (a.type == "String" or a.type == "Number"
+                          or a.type == "Boolean" or a.type == "Nil") then
+                        parse_error("annotation payloads must be literal constants")
+                    end
+                end
+            end
+            list[#list + 1] = { name = ann_name, args = ann_args, line = tokens[i - 2].line }
+        end
+        return list
     end
 
     function parse_expression(scope)        -- `or` (loosest)
@@ -721,6 +781,52 @@ function parse(tokens, markers)
             return at(ast.UnaryOp(op, parse_unary(scope), tokens[i - 1].line))
         end
         return parse_power(scope)
+    end
+
+    function parse_ret_signature()
+        if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "->" then
+            
+        end
+    end -- will be used for function return type signature parsing in the future
+
+    -- name list shared by local/global declarations: Name {"," Name}
+    function parse_name_list(noun)
+        local names = {}
+        while true do
+            if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
+                parse_error("expected name in " .. noun .. " declaration")
+            end
+            guard_flat_name(tokens[i].value, "variable")
+            names[#names + 1] = ast.Identifier(tokens[i].value)
+            i = i + 1
+            if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," then
+                i = i + 1
+            else break end
+        end
+        return names
+    end
+
+    -- declaration tail shared by local/global: [: Type] [= exprlist]
+    -- battle-tested via the local branch (battery coverage); global reuses it
+    function parse_decl_tail(names, decl_scope)
+        local declaration_type
+        if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ":" then
+            i = i + 1                               -- the declaration consumes ':'
+            declaration_type = parse_type()
+        end
+        local values = {}
+        if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "=" then
+            i = i + 1
+            while true do
+                local v = parse_expression(decl_scope)
+                if not v then parse_error("expected expression") end
+                values[#values + 1] = v
+                if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," then
+                    i = i + 1
+                else break end
+            end
+        end
+        return declaration_type, values
     end
 
     function parse_power(scope)             -- `^` (tightest, RIGHT-assoc)
@@ -853,7 +959,6 @@ function parse(tokens, markers)
         local token = tokens[i]
         if not token then return nil end
         current_parse_line = token.line or current_parse_line
-        
         if token.type == "KEYWORD" and token.value == "local" then
             i = i + 1  -- skip 'local'
             if tokens[i] and tokens[i].type == "KEYWORD"
@@ -881,36 +986,53 @@ function parse(tokens, markers)
                 fn.name = nil
                 return at(ast.LocalDeclaration({ name }, { fn }), token.line)
             end
-            local names = {}
-            while true do
-                if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
-                    parse_error("expected name in local declaration")
-                end
-                names[#names + 1] = ast.Identifier(tokens[i].value)
-                i = i + 1
-                if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," then
-                    i = i + 1
-                else break end
-            end
-            local declaration_type
-            if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ":" then
-                i = i + 1                               -- the declaration consumes ':'
-                declaration_type = parse_type()
-            end
-            local values = {}
-            if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "=" then
-                i = i + 1
-                while true do
-                    local v = parse_expression(scope)
-                    if not v then parse_error("expected expression") end
-                    values[#values + 1] = v
-                    if tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," then
-                        i = i + 1
-                    else break end
-                end
-            end
+            local names = parse_name_list("local")
+            local declaration_type, values = parse_decl_tail(names, scope)
             return at(ast.LocalDeclaration(names, values, declaration_type), token.line)
-
+        elseif token.type == "KEYWORD" and token.value == "global" then
+            i = i + 1  -- skip 'global'
+            local is_abstract, is_final = false, false
+            while tokens[i] and tokens[i].type == "KEYWORD"
+                  and (tokens[i].value == "abstract" or tokens[i].value == "final") do
+                if tokens[i].value == "abstract" then is_abstract = true else is_final = true end
+                i = i + 1
+            end
+            if is_final and is_abstract then
+                parse_error("'final abstract' is contradictory (SPEC §6.6)")
+            end
+            if (is_abstract or is_final) then
+                -- mirrors the bare forms: prefixes belong to classes only
+                if not (tokens[i] and tokens[i].type == "KEYWORD" and tokens[i].value == "class") then
+                    parse_error("expected 'class' after 'abstract'/'final'")
+                end
+                local node = parse_class("class", is_abstract, scope)
+                if is_final then node.is_final = true end
+                node.global_export = true
+                return at(node, token.line)
+            end
+            -- modifier form: global function/class/interface/data — the export
+            -- surface (headersgen scans these); the flag rides the natural node
+            if tokens[i] and tokens[i].type == "KEYWORD" and tokens[i].value == "function" then
+                local node = parse_expression(scope)
+                if not node or node.type ~= "FunctionDeclaration" or not node.name then
+                    parse_error("'global function' needs a named function declaration")
+                end
+                node.global_export = true
+                return at(node, token.line)
+            elseif tokens[i] and tokens[i].type == "KEYWORD"
+                   and (tokens[i].value == "class" or tokens[i].value == "interface"
+                        or tokens[i].value == "data" or tokens[i].value == "object") then
+                if tokens[i].value == "object" and not top_level then
+                    parse_error("objects can only be declared at the top level")
+                end
+                local node = parse_class(tokens[i].value, false, scope)
+                node.global_export = true
+                return at(node, token.line)
+            end
+            -- variable form: global x, y [: Type] [= values]
+            local names = parse_name_list("global")
+            local declaration_type, values = parse_decl_tail(names, scope)
+            return at(ast.GlobalDeclaration(names, values, declaration_type), token.line)
         elseif token.type == "KEYWORD" and token.value == "do" then
             i = i + 1  -- skip 'do'
             local body = parse_block({ ["end"] = true }, scope)
@@ -926,7 +1048,13 @@ function parse(tokens, markers)
 
         elseif token.type == "SYMBOL" and token.value == "{" then
             parse_error("unexpected '{' — a table constructor is an expression, not a statement")
-
+        
+        elseif token.type == "SYMBOL" and token.value == "@" then
+            local list = parse_annotation_list(scope)
+            local stmt = parse_statement(scope)
+            if not stmt then parse_error("expected statement after annotation list") end
+            stmt.annotations = list
+            return stmt
         elseif token.type == "KEYWORD" and token.value == "if" then
             return parse_if_statement(scope)
 
@@ -949,8 +1077,9 @@ function parse(tokens, markers)
             if n1 and n1.type == "SYMBOL" and n1.value == ":"
                   and n2 and n2.type == "IDENTIFIER"
                   and n3 and n3.type == "SYMBOL" and n3.value == "=" then
+                guard_flat_name(token.value, "declared name")
                 local name = ast.Identifier(token.value)
-                i = i + 2                                   -- skip name and ':'
+                i = i + 2                                   -- skip name and ':' 
                 local dtype = parse_type()
                 if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "=") then
                     parse_error("expected '=' after the type in a declaration")
@@ -1101,6 +1230,60 @@ function parse(tokens, markers)
             -- nil IS a type (SPEC §2.2): local x : nil, and unions A | B | nil
             base = at(ast.Type("nil", false), tokens[i].line)
             i = i + 1
+        elseif t.type == "SYMBOL" and t.value == "(" then
+            -- function type: (params) -> (rets) — both sides are parenthesized
+            -- lists; bare grouping like (A | B) is NOT grammar (SPEC §2.2)
+            i = i + 1
+            local params = {}
+            local varargs = false
+            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ")") then
+                if tokens[i].value == "..." then
+                    varargs = true
+                    i = i + 1
+                    if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ")") then
+                        parse_error("'...' must be the last parameter type")
+                    end
+                else
+                    params[#params + 1] = parse_type()
+                    while tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," do
+                        i = i + 1
+                        if tokens[i] and tokens[i].value == "..." then
+                            varargs = true
+                            i = i + 1
+                            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ")") then
+                                parse_error("'...' must be the last parameter type")
+                            end
+                        else
+                            params[#params + 1] = parse_type()
+                        end
+                    end
+                end
+            end
+            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ")") then
+                parse_error("expected ')' after parameter types")
+            end
+            i = i + 1
+            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "->") then
+                parse_error("expected '->' after parameter list — parenthesized types are arrow parameter lists")
+            end
+            i = i + 1
+            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "(") then
+                parse_error("expected '(' before return types — rets are parenthesized lists, e.g. -> (boolean)")
+            end
+            i = i + 1
+            local rets = {}
+            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ")") then
+                rets[#rets + 1] = parse_type()
+                while tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == "," do
+                    i = i + 1
+                    rets[#rets + 1] = parse_type()
+                end
+            end
+            if not (tokens[i] and tokens[i].type == "SYMBOL" and tokens[i].value == ")") then
+                parse_error("expected ')' after return types")
+            end
+            i = i + 1
+            base = at(ast.FunctionType(params, rets, varargs), t.line)
         else
             parse_error("expected type name")
         end
@@ -1199,6 +1382,7 @@ function parse(tokens, markers)
                     parse_error("varargs '...' must be the last parameter")
                 end
             elseif tokens[i].type == "IDENTIFIER" then
+                guard_flat_name(tokens[i].value, "parameter")
                 local pname = ast.Identifier(tokens[i].value)
                 local pline = tokens[i].line
                 i = i + 1
@@ -1237,6 +1421,7 @@ function parse(tokens, markers)
         if not (tokens[i] and tokens[i].type == "IDENTIFIER") then
             parse_error("expected " .. kind .. " name")
         end
+        guard_flat_name(tokens[i].value, "class name")
         local class_name = ast.Identifier(tokens[i].value)
         i = i + 1
 
@@ -1313,6 +1498,7 @@ function parse(tokens, markers)
                 visibility = tokens[i].value
                 i = i + 1
             end
+            local member_anns = parse_annotation_list(scope)
             if tokens[i].type == "KEYWORD" and tokens[i].value == "default" then
                 i = i + 1
                 is_default = true
@@ -1351,7 +1537,7 @@ function parse(tokens, markers)
                     parse_error("abstract members are only allowed in abstract classes")
                 end
             end
-local is_nested_class = false
+            local is_nested_class = false
             if tokens[i].type == "KEYWORD"
                and (tokens[i].value == "class" or tokens[i].value == "interface"
                     or tokens[i].value == "data") then
@@ -1375,6 +1561,7 @@ local is_nested_class = false
                 if not fn.name then
                     parse_error("class methods must be named")
                 end
+                fn.annotations = member_anns
                 -- implicit self: a class method without an explicit first
                 -- parameter gets `self : ClassName` injected — the parser knows
                 -- the class name here, so the injected param is fully typed
@@ -1451,7 +1638,7 @@ end
 -- "table[string, number?]" → Type AST, via the real grammar (a synthetic
 -- annotated local drives the normal pipeline; its annotation IS the type)
 local function parse_type_string(text)
-    local nodes = parse(tokenize("local __soleil_type_probe : " .. text .. " = nil", "soleil"))
+    local nodes = parse(tokenize("local soleil_type_probe : " .. text .. " = nil", "soleil"))
     local decl = nodes[1]
     if decl and decl.type == "LocalDeclaration" and decl.declaration_type then
         return decl.declaration_type

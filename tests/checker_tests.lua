@@ -194,9 +194,9 @@ local valid = {
   "local f5 = function() : number, string\n    return 1, \"x\"\nend",
   "local f6 = function() : number\n    return 1\nend",
   "local f = function() : boolean, boolean\n    return select(1, true, false)\nend",
-  -- typed-uninitialized: the sanctioned deferred form (shape is known)
+  -- deferred init (DFA): typed-uninitialized is legal — reads before a
+  -- straight-line assignment error at the read site
   "local x : number\nx = 5\nlocal n : number = x",
-  "local cfg : table[string, unknown]\ncfg[\"k\"] = 1",
   -- implicit self: class methods without an explicit self param get a typed one
   "class C(t : string)\n    function d() : string return self.t end\nend\nlocal c = C(\"s\")\nlocal x : string = c:d()",
   "local x : unknown? = nil\nif x ~= nil then\n    local v : unknown = x.k\nend",
@@ -333,7 +333,19 @@ local invalid = {
   -- class-name discipline
   { "local function f()\n    class Q(x : number) end\n    class Q(y : number) end\n    return Q(1)\nend", "duplicate class name" },
   { "local u : unknown = 1\nlocal n : number = u", "expected a compatible type" },
+  -- DFA: indexing before any assignment compiles to indexing nil — the old
+  -- checker blessed this and it crashed at runtime
+  { "local cfg : table[string, unknown]\ncfg[\"k\"] = 1", "used before assignment" },
+  { "local x : number\nprint(x)", "used before assignment" },
+  { "local x : number\nif true then\n    x = 1\nend\nprint(x)", "used before assignment" },
   { "local t : table[string, unknown] = { n = 5 }\nlocal v = t.n\nprint(v + 1)", "needs numbers" },
+  -- global redeclaration: globals are file-scoped single bindings, not
+  -- last-wins overwrites (the export surface can't express two bindings)
+  { "global counter = 1\nglobal counter = 2", "already declared in this file" },
+  { "global function tick() : string return \"a\" end\n"
+    .. "global function tick() : string return \"b\" end", "already declared in this file" },
+  { "global function tick() : string return \"a\" end\nglobal tick = 5", "already declared in this file" },
+  { "global print = 1", "already declared in this file" },
   { "local a : any = 1", "`any` is deprecated" },
   { "class A(x : number) end\nclass B extends A(0)\n    function f(self : B) : number return super.nope(self) end\nend", "no method" },
   -- interface v2: mandate + implements violations

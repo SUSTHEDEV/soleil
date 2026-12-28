@@ -1,6 +1,65 @@
 local Codegen = {}
 
-function Codegen.generate(ast_nodes)
+function Codegen.generate(ast_nodes, options)
+    options = options or {}
+    local dialect = options.dialect or "lua"   -- default = current behavior
+    local is_soleil = (dialect == "soleil")    -- module pattern: soleil only
+    -- terminator analysis (shared logic with the checker's Phase 6 warning):
+    -- the chunk provably exits via an explicit return iff its last statement
+    -- is a return, a do-block that terminates, or an if-chain where every
+    -- branch (including the final else) terminates. Conditional returns
+    -- (`if c then return end`) fall through — exports stay live there.
+    local chunk_has_return = false             -- conflict trigger, consumed in Phase 4
+    local terminator_ret = nil                 -- the return node, for diagnostics
+    -- chunk-local inventory (Phase 2): every name the file binds at chunk level,
+    -- forward-declared at the top of the emitted chunk in Phase 3
+    local chunk_locals, exports, seen = {}, {}, {}
+    local register_estimate = 0                -- top-level statement locals also
+                                               -- consume registers: budget counts both
+    local function record_local(name)
+        if not seen[name] then
+            seen[name] = true
+            chunk_locals[#chunk_locals + 1] = name
+        end
+    end
+    local function chunk_terminates(stmts)
+        local last = stmts and stmts[#stmts]
+        if not last then return false, nil end
+        if last.type == "ReturnStatement" then return true, last end
+        if last.type == "Block" then return chunk_terminates(last.statements) end
+        if last.type == "IfStatement" then
+            local node, first_ret = last, nil
+            while node do
+                if not node.thenBlock then return false, nil end
+                local t, r = chunk_terminates(node.thenBlock.statements)
+                if not t then return false, nil end
+                first_ret = first_ret or r
+                if not node.elseBlock then return false, nil end
+                if node.elseBlock.type ~= "IfStatement" then
+                    local t2, r2 = chunk_terminates(node.elseBlock.statements)
+                    return t2, (t2 and (first_ret or r2)) or nil
+                end
+                node = node.elseBlock
+            end
+        end
+        return false, nil
+    end
+    chunk_has_return, terminator_ret = chunk_terminates(ast_nodes)
+    for _, stmt in ipairs(ast_nodes) do
+        if stmt.type == "GlobalDeclaration" then
+            for _, n in ipairs(stmt.names) do
+                record_local(n.name)
+                exports[n.name] = "var"        -- the keyword IS the export marker
+            end
+        elseif stmt.type == "LocalDeclaration" then
+            register_estimate = register_estimate + #stmt.names
+        elseif stmt.type == "FunctionDeclaration" and stmt.name
+               and stmt.name.type == "Identifier" then
+            record_local(stmt.name.name)              -- ALL named fns: file-private default
+            if stmt.global_export then exports[stmt.name.name] = "fn" end
+        end
+        -- dotted names (a.b): skipped — not chunk locals (Lua forbids local a.b)
+    end
     local lines = {}
     local indent = 0
 
@@ -24,7 +83,35 @@ function Codegen.generate(ast_nodes)
         end
     end
     collect_classes(ast_nodes)
-
+    for qname, node in pairs(class_nodes) do
+        local cname = node.qname or node.name.name
+        if node.class_type == "object" then
+            record_local(node.name.name)              -- singleton: name IS the instance
+            if node.global_export then exports[node.name.name] = "object" end
+        end
+        if node.class_type ~= "interface" then
+            -- ALL non-interface classes (objects included) bind machinery:
+            -- the gated emitter assigns these, so they must be chunk locals
+            record_local("__" .. cname .. "_new")     -- constructor
+            for _, m in ipairs(node.body.statements) do
+                if m.type == "FunctionDeclaration" then
+                    record_local("__" .. cname .. "_" .. m.name.name)
+                end
+            end
+        else
+            for _, m in ipairs(node.body.statements) do   -- interface defaults
+                if m.type == "FunctionDeclaration" and m.body and #m.body.statements > 0 then
+                    record_local("__" .. cname .. "_" .. m.name.name)
+                end
+            end
+        end
+        -- class export (constructor value) — only kinds that EMIT a
+        -- constructor (class/data). Interfaces have none (__I_new would be
+        -- nil in the table); objects already exported above as the instance
+        if node.global_export and (node.class_type == "class" or node.class_type == "data") then
+            exports[cname] = "class"
+        end
+    end
     -- multiline-aware: continuation lines keep the current indentation
     local function emit(text)
         local start = 1
@@ -36,7 +123,16 @@ function Codegen.generate(ast_nodes)
             start = nl + 1
         end
     end
-
+    -- Phase 3: the chunk-local budget guards the forward-declaration header.
+    -- Statement locals share the same 200-register pool — count both sides.
+    if is_soleil and #chunk_locals + register_estimate > 190 then
+        error("codegen: file exceeds Lua's 200-local budget (" .. #chunk_locals
+            .. " chunk locals + " .. register_estimate
+            .. " statement locals) — split the module")
+    end
+    if is_soleil and #chunk_locals > 0 then
+        emit("local " .. table.concat(chunk_locals, ", "))
+    end
     local function namestr(n)
         if n.type == "Identifier" then return n.name end
         if n.type == "TableIndex" then return namestr(n.table) .. "." .. n.index.name end
@@ -103,7 +199,15 @@ function Codegen.generate(ast_nodes)
             else
                 emit("local " .. table.concat(names, ", "))
             end                                             -- declaration_type: dropped (erasure)
-
+        elseif kind == "GlobalDeclaration" then
+            -- parity with the implicit global form: values assign as plain
+            -- globals; bare declarations emit nothing. Locals+return-table
+            -- replaces this in the module-pattern phases.
+            local vals = {}
+            for _, v in ipairs(node.values) do vals[#vals + 1] = codegen_expr(v) end
+            for i, n in ipairs(node.names) do
+                if vals[i] then emit(n.name .. " = " .. vals[i]) end
+            end
         elseif kind == "Assignment" then
             local targets, vals = {}, {}
             for _, t in ipairs(node.variables) do targets[#targets + 1] = codegen_expr(t) end
@@ -169,7 +273,12 @@ function Codegen.generate(ast_nodes)
                 params[#params + 1] = (p.type == "Param") and p.name.name or "..."
             end
             if node.name then
-                emit("function " .. namestr(node.name) .. "(" .. table.concat(params, ", ") .. ")")
+                if is_soleil and node.name.type == "Identifier"
+                      and seen[node.name.name] then
+                    emit(node.name.name .. " = function(" .. table.concat(params, ", ") .. ")")
+                else
+                    emit("function " .. namestr(node.name) .. "(" .. table.concat(params, ", ") .. ")")
+                end
                 codegen_block(node.body)
                 emit("end")
             else
@@ -199,9 +308,15 @@ function Codegen.generate(ast_nodes)
                         for i, p in ipairs(m.parameters) do
                             if i > 1 then params[#params + 1] = p.name.name end   -- self is implicit
                         end
-                        emit("function __" .. cname .. "_" .. m.name.name
-                            .. "(self" .. (#params > 0 and ", " .. table.concat(params, ", ") or "")
-                            .. ")")
+                        if is_soleil then
+                            emit("__" .. cname .. "_" .. m.name.name .. " = function(self"
+                                .. (#params > 0 and ", " .. table.concat(params, ", ") or "")
+                                .. ")")
+                        else
+                            emit("function __" .. cname .. "_" .. m.name.name
+                                .. "(self" .. (#params > 0 and ", " .. table.concat(params, ", ") or "")
+                                .. ")")
+                        end
                         codegen_block(m.body)
                         emit("end")
                     elseif m.type == "ClassDeclaration" then
@@ -220,7 +335,11 @@ function Codegen.generate(ast_nodes)
                 for _, p in ipairs(node.params or {}) do
                     ctor[#ctor + 1] = p.name.name
                 end
-                emit("function __" .. cname .. "_new(" .. table.concat(ctor, ", ") .. ")")
+                if is_soleil then
+                    emit("__" .. cname .. "_new = function(" .. table.concat(ctor, ", ") .. ")")
+                else
+                    emit("function __" .. cname .. "_new(" .. table.concat(ctor, ", ") .. ")")
+                end
                 indent = indent + 1
                 if node.extends_name and class_nodes[node.extends_qname or node.extends_name.name] then
                     local sargs = {}
@@ -293,8 +412,14 @@ function Codegen.generate(ast_nodes)
                         for i, p in ipairs(m.parameters) do
                             if i > 1 then params[#params + 1] = p.name.name end
                         end
-                        emit("function __" .. iq .. "_" .. m.name.name
-                            .. "(self" .. (#params > 0 and ", " .. table.concat(params, ", ") or "") .. ")")
+                        if is_soleil then
+                            emit("__" .. iq .. "_" .. m.name.name .. " = function(self"
+                                .. (#params > 0 and ", " .. table.concat(params, ", ") or "")
+                                .. ")")
+                        else
+                            emit("function __" .. iq .. "_" .. m.name.name
+                                .. "(self" .. (#params > 0 and ", " .. table.concat(params, ", ") or "") .. ")")
+                        end
                         codegen_block(m.body)
                         emit("end")
                     end
@@ -472,6 +597,18 @@ function Codegen.generate(ast_nodes)
 
     for _, stmt in ipairs(ast_nodes) do
         codegen_stmt(stmt)
+    end
+    -- Phase 4: the export surface — global-marked names ride the return table
+    if is_soleil and not chunk_has_return and next(exports) then
+        local parts = {}
+        for name, kind in pairs(exports) do
+            if kind == "class" then
+                parts[#parts + 1] = name .. " = __" .. name .. "_new"
+            else                        -- fn / var / object: the local IS the value
+                parts[#parts + 1] = name .. " = " .. name
+            end
+        end
+        emit("return { " .. table.concat(parts, ", ") .. " }")
     end
     return table.concat(lines, "\n")
 end
